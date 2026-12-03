@@ -6,7 +6,7 @@ from typing import Optional, Tuple, List, Dict, Sequence
 import numpy as np
 import matplotlib.pyplot as plt
 import scipy.io as sio
-from spectral import open_image
+from .envi_io import read_envi
 
 from .utils import load_wavelengths
 
@@ -47,10 +47,8 @@ def _load_cube_any(path: str, key: Optional[str]) -> Tuple[np.ndarray, Optional[
         return arr, None
 
     elif ext == ".hdr":
-        ds = open_image(path)
-        cube = np.asarray(ds.load(), dtype=np.float32)
-        meta = getattr(ds, "metadata", {}) or {}
-        return cube, meta
+        cube, meta = read_envi(path)
+        return np.asarray(cube, dtype=np.float32), meta
 
     else:
         raise ValueError("Unsupported file type (use .mat or .hdr)")
@@ -66,10 +64,10 @@ def _spectrum_pixel(cube: np.ndarray, x: int, y: int) -> np.ndarray:
 
 def _spectrum_roi(cube: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> np.ndarray:
     h, w, b = cube.shape
-    xs, xe = sorted((max(0, x0), min(w, x1)))
-    ys, ye = sorted((max(0, y0), min(h, y1)))
-    if xs == xe or ys == ye:
-        raise ValueError("Empty ROI after clipping.")
+    xs, xe = max(0, min(w, x0)), max(0, min(w, x1))
+    ys, ye = max(0, min(h, y0)), max(0, min(h, y1))
+    if xs >= xe or ys >= ye:
+        raise ValueError("ROI must have x0 < x1 and y0 < y1 after clipping")
     roi = cube[ys:ye, xs:xe, :]
     return roi.reshape(-1, roi.shape[-1]).mean(axis=0).astype(np.float32)
 
@@ -101,6 +99,7 @@ def plot_pixel(
         wavelengths_mat=wavelengths_mat,
         wavelengths_csv=wavelengths_csv,
         envi_header_meta=meta,
+        n_bands=cube.shape[-1],
     )
     spec = _spectrum_pixel(cube, x, y)
 
@@ -118,6 +117,7 @@ def plot_pixel(
     plt.legend()
     plt.tight_layout()
     if save:
+        os.makedirs(os.path.dirname(os.path.abspath(save)), exist_ok=True)
         plt.savefig(save, dpi=300)
     if show:
         plt.show()
@@ -147,6 +147,7 @@ def plot_roi(
         wavelengths_mat=wavelengths_mat,
         wavelengths_csv=wavelengths_csv,
         envi_header_meta=meta,
+        n_bands=cube.shape[-1],
     )
     spec = _spectrum_roi(cube, x0, y0, x1, y1)
 
@@ -164,6 +165,7 @@ def plot_roi(
     plt.legend()
     plt.tight_layout()
     if save:
+        os.makedirs(os.path.dirname(os.path.abspath(save)), exist_ok=True)
         plt.savefig(save, dpi=300)
     if show:
         plt.show()
@@ -198,13 +200,13 @@ def plot_leaf_center(
         if not os.path.exists(leaf_hdr):
             raise FileNotFoundError(f"Missing clipped leaf: {leaf_hdr}")
 
-        ds = open_image(leaf_hdr)
-        cube = np.asarray(ds.load(), dtype=np.float32)
-        meta = getattr(ds, "metadata", {}) or {}
+        cube, meta = read_envi(leaf_hdr)
+        cube = np.asarray(cube, dtype=np.float32)
         wl = load_wavelengths(
             wavelengths_mat=wavelengths_mat,
             wavelengths_csv=wavelengths_csv,
             envi_header_meta=meta,
+            n_bands=cube.shape[-1],
         )
         if wl_global is None:
             wl_global = wl
@@ -230,6 +232,7 @@ def plot_leaf_center(
     plt.legend()
     plt.tight_layout()
     if save:
+        os.makedirs(os.path.dirname(os.path.abspath(save)), exist_ok=True)
         plt.savefig(save, dpi=300)
     if show:
         plt.show()
@@ -263,13 +266,13 @@ def plot_leaf_centers_multi(
         if not os.path.exists(leaf_hdr):
             raise FileNotFoundError(f"Missing clipped leaf: {leaf_hdr}")
 
-        ds = open_image(leaf_hdr)
-        cube = np.asarray(ds.load(), dtype=np.float32)
-        meta = getattr(ds, "metadata", {}) or {}
+        cube, meta = read_envi(leaf_hdr)
+        cube = np.asarray(cube, dtype=np.float32)
         wl = load_wavelengths(
             wavelengths_mat=wavelengths_mat,
             wavelengths_csv=wavelengths_csv,
             envi_header_meta=meta,
+            n_bands=cube.shape[-1],
         )
         if wl_global is None:
             wl_global = wl
@@ -295,6 +298,7 @@ def plot_leaf_centers_multi(
     plt.legend()
     plt.tight_layout()
     if save:
+        os.makedirs(os.path.dirname(os.path.abspath(save)), exist_ok=True)
         plt.savefig(save, dpi=300)
     if show:
         plt.show()

@@ -1,95 +1,87 @@
+"""Shared output-folder helpers and wavelength loading/alignment."""
 from __future__ import annotations
 
-import os
 import csv
-from typing import Optional, Dict, List
+import os
+from pathlib import Path
+from typing import Dict, List, Optional
 
 import numpy as np
 import scipy.io as sio
 
 
 def ensure_outdir(path: str) -> None:
+    """Create an output *directory* if necessary (including dotted names)."""
+    if path:
+        Path(path).mkdir(parents=True, exist_ok=True)
+
+
+def align_wavelengths(wavelengths: Optional[np.ndarray], n_bands: int) -> Optional[np.ndarray]:
+    """Align native-band wavelengths to a spectrally binned cube.
+
+    Supports exact matches and integer-factor spectral binning (including a
+    trailing group of incomplete channels that calibration drops). Other size
+    mismatches fail explicitly; silently truncating native wavelengths gives
+    incorrect green/red/NIR indices.
     """
-    Create a directory if it doesn't exist.
-
-    If `path` looks like a file (has an extension), we create the parent dir.
-    If `path` looks like a directory, we create that directory.
-    """
-    if not path:
-        return
-
-    # If it has an extension, treat as file path
-    if os.path.splitext(path)[1]:
-        d = os.path.dirname(path)
-    else:
-        d = path
-
-    if d and not os.path.exists(d):
-        os.makedirs(d, exist_ok=True)
+    if wavelengths is None:
+        return None
+    wl = np.asarray(wavelengths, dtype=float).reshape(-1)
+    if n_bands < 1 or wl.size == 0 or not np.all(np.isfinite(wl)):
+        raise ValueError('Wavelength vector must contain finite values and cube must have bands')
+    if wl.size == n_bands:
+        return wl
+    factor = wl.size // n_bands
+    # Example: raw 348 bands -> 116 with k=3; raw 349 -> 116, 1 dropped.
+    if factor >= 2 and wl.size - n_bands * factor < factor:
+        return wl[:n_bands * factor].reshape(n_bands, factor).mean(axis=1)
+    raise ValueError(f'Wavelength length ({wl.size}) does not match cube bands ({n_bands}) '
+                     'or a valid integer spectral-binning factor. Provide matched wavelengths.')
 
 
-def load_wavelengths(
-    *,
-    wavelengths_mat: Optional[str] = None,
-    wavelengths_csv: Optional[str] = None,
-    envi_header_meta: Optional[Dict] = None,
-) -> Optional[np.ndarray]:
-    """
-    Load wavelengths from:
-      1) MAT file containing key 'wavelength' (preferred)
-      2) CSV with one wavelength per row (or a column containing 'wavelength')
-      3) ENVI header metadata 'wavelength' field (if provided)
-
-    Returns
-    -------
-    np.ndarray or None
-        Float array of shape (bands,), or None if nothing found.
-
-    Raises
-    ------
-    ValueError if a MAT/CSV file is given but wavelengths cannot be parsed.
-    """
-    # 1) MAT file
+def load_wavelengths(*, wavelengths_mat: Optional[str] = None,
+                     wavelengths_csv: Optional[str] = None,
+                     envi_header_meta: Optional[Dict] = None,
+                     n_bands: Optional[int] = None) -> Optional[np.ndarray]:
+    """Load wavelength vector from MAT, CSV, or ENVI header; align if requested."""
+    wl = None
     if wavelengths_mat:
-        if not os.path.exists(wavelengths_mat):
+        if not os.path.isfile(wavelengths_mat):
             raise FileNotFoundError(wavelengths_mat)
         m = sio.loadmat(wavelengths_mat)
-        wl = m.get("wavelength", None)
-        if wl is None:
-            raise ValueError(f"No 'wavelength' key in {wavelengths_mat}")
-        return np.asarray(wl).ravel().astype(float)
-
-    # 2) CSV file
-    if wavelengths_csv:
-        if not os.path.exists(wavelengths_csv):
+        if 'wavelength' not in m:
+            raise ValueError(f"No 'wavelength' variable in {wavelengths_mat}")
+        wl = np.asarray(m['wavelength'], dtype=float).ravel()
+    elif wavelengths_csv:
+        if not os.path.isfile(wavelengths_csv):
             raise FileNotFoundError(wavelengths_csv)
         vals: List[float] = []
-        with open(wavelengths_csv, newline="") as f:
-            reader = csv.reader(f)
-            header = next(reader, None)
-            if header and any("wavelength" in h.lower() for h in header):
-                idx = [i for i, h in enumerate(header) if "wavelength" in h.lower()][0]
-                for row in reader:
-                    if row and row[idx]:
-                        vals.append(float(row[idx]))
-            else:
-                # no header or unknown -> treat first column as numeric
-                if header:
-                    try:
-                        vals.append(float(header[0]))
-                    except Exception:
-                        pass
-                for row in reader:
-                    if row and row[0]:
-                        vals.append(float(row[0]))
+        with open(wavelengths_csv, newline='', encoding='utf-8-sig') as f:
+            rows = csv.reader(f)
+            header = next(rows, None)
+            idx = next((i for i, v in enumerate(header or []) if 'wavelength' in v.lower()), 0)
+            if header:
+                try:
+                    vals.append(float(header[idx]))
+                except (ValueError, IndexError):
+                    pass
+            for row in rows:
+                if len(row) > idx and row[idx].strip():
+                    vals.append(float(row[idx]))
         if not vals:
-            raise ValueError(f"No numeric wavelengths found in {wavelengths_csv}")
-        return np.asarray(vals, dtype=float)
+            raise ValueError(f'No wavelengths in {wavelengths_csv}')
+        wl = np.asarray(vals, dtype=float)
+    elif envi_header_meta and 'wavelength' in envi_header_meta:
+        wl = np.asarray(envi_header_meta['wavelength'], dtype=float).ravel()
+    return align_wavelengths(wl, n_bands) if n_bands is not None else wl
 
-    # 3) ENVI metadata
-    if envi_header_meta and "wavelength" in envi_header_meta:
-        wl = np.asarray(envi_header_meta["wavelength"], dtype=float).ravel()
-        return wl
 
-    # Nothing given
-    return None
+def nearest_band(wavelengths: np.ndarray, target_nm: float) -> int:
+    """Return closest band, refusing targets outside the observed wavelength range."""
+    wl = np.asarray(wavelengths, dtype=float).ravel()
+    if wl.size == 0 or not np.all(np.isfinite(wl)):
+        raise ValueError('Wavelengths must be finite and nonempty')
+    if not (float(wl.min()) <= target_nm <= float(wl.max())):
+        raise ValueError(f'Target {target_nm:g} nm is outside measured wavelengths '
+                         f'{wl.min():g}–{wl.max():g} nm')
+    return int(np.argmin(np.abs(wl - target_nm)))

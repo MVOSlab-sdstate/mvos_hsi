@@ -16,3 +16,5 @@ __all__ = [
     "plot_pixel", "plot_roi", "plot_leaf_center", "plot_leaf_centers_multi",
     "load_wavelengths",
 ]
+
+__version__ = "0.2.3"

@@ -1,13 +1,28 @@
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
-env/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
 .venv/
 build/
 dist/
-*.egg-info/
-.mypy_cache/
-.ipynb_checkpoints/
+*.hdr
+*.img
+*.HDR
+*.IMG
+*.mat
+
+# Local input datasets and examples
+/example_data/
+/data/
+/datasets/
+
+# OS, editors and local secrets
+.DS_Store
+Thumbs.db
 .vscode/
 .idea/
+.env
+.env.*
+.pypirc
+.ipynb_checkpoints/
+*.log

@@ -19,14 +19,19 @@ def _add_calibration(sub):
     s1.add_argument("--dark", required=True)
     s1.add_argument("--k", type=int, default=_cal.DEFAULT_SPECTRAL_BIN, help="Spectral bin factor (>=1)")
     s1.add_argument("--spatial", type=int, default=_cal.DEFAULT_SPATIAL_BIN, help="Spatial bin factor (>=1)")
-    s1.set_defaults(
-        func=lambda a: _cal.calibrate(
-            a.sample,
-            a.dark,
-            spectral_bin=a.k,
-            spatial_bin=a.spatial,
-        )
-    )
+    def _run_single(a):
+        from scipy.io import savemat
+        out = _cal.calibrate(a.sample, a.dark, spectral_bin=a.k,
+                             spatial_bin=a.spatial)
+        wl = _cal._sample_wavelengths(a.sample, out['R_plant'].shape[-1])
+        for suffix, key in [('R', 'R_plant'), ('F', 'F_plant')]:
+            payload = {key: out[key]}
+            if wl is not None:
+                payload['wavelength'] = wl
+            savemat(f'{a.sample}_{suffix}.mat', payload)
+        return {'saved': [f'{a.sample}_R.mat', f'{a.sample}_F.mat']}
+
+    s1.set_defaults(func=_run_single)
 
     s2 = sp.add_parser("folder", help="Calibrate a whole folder")
     s2.add_argument("--folder", required=True)
@@ -44,36 +49,21 @@ def _add_calibration(sub):
 
 
 def _add_clipping(sub):
-    p = sub.add_parser("clipping", help="Clip leaves using NDVI/CI-RedEdge/GCI")
-    sp = p.add_subparsers(dest="mode", required=True)
-
-    s1 = sp.add_parser("folder", help="Clip all calibrated samples in a folder")
-    s1.add_argument("--folder", required=True)
-    s1.add_argument("--index", choices=["ndvi", "ciredge", "gci"], default="ndvi")
-    s1.add_argument("--wavelengths-mat")
-    s1.add_argument("--wavelengths-csv")
-    s1.add_argument("--threshold-mode", choices=["auto", "manual"], default="auto")
-    s1.add_argument("--threshold-value", type=float)
-    s1.add_argument("--min-area", type=int, default=100)
-    s1.add_argument("--crop-mode", choices=["square", "tight"], default="square")
-    s1.add_argument("--crop-size", type=int, default=30)
-    s1.add_argument("--pad", type=int, default=0)
-    s1.add_argument("--outdir")
-    s1.set_defaults(
-        func=lambda a: _clip.clip_folder(
-            folder=a.folder,
-            index=a.index,
-            wavelengths_mat=a.wavelengths_mat,
-            wavelengths_csv=a.wavelengths_csv,
-            threshold_mode=a.threshold_mode,
-            threshold_value=a.threshold_value,
-            min_area=a.min_area,
-            crop_mode=a.crop_mode,
-            crop_size=a.crop_size,
-            pad=a.pad,
-            outdir=a.outdir,
-        )
-    )
+    p = sub.add_parser('clipping', help='Vegetation index leaf clipping and QC')
+    sp = p.add_subparsers(dest='mode', required=True)
+    s1 = sp.add_parser('folder', help='Clip calibrated *_R.mat cubes in a folder')
+    s1.add_argument('--folder', required=True)
+    _clip._add_cli_flags(s1)
+    s1.set_defaults(func=lambda a: _clip.clip_folder(
+        folder=a.folder, index=a.index,
+        wavelengths_mat=a.wavelengths_mat, wavelengths_csv=a.wavelengths_csv,
+        threshold_mode=a.threshold_mode, threshold_value=a.threshold_value,
+        min_area=a.min_area, crop_mode=a.crop_mode, crop_size=a.crop_size,
+        pad=a.pad, outdir=a.outdir, qc_enable=a.qc,
+        qc_mode=a.qc_mode, qc_require_green=not a.qc_no_green,
+        qc_nir_min=a.qc_nir_min, qc_nir_nm=a.qc_nir_nm,
+        qc_roi=a.qc_roi, qc_print=a.qc_print,
+    ))
 
 
 def _add_augmentation(sub):
@@ -85,6 +75,7 @@ def _add_augmentation(sub):
         spx.add_argument("--rotate", nargs=2, type=int)
         spx.add_argument("--shear", nargs=2, type=int)
         spx.add_argument("--scale", nargs=2, type=float)
+        spx.add_argument("--seed", type=int, help="Optional random seed")
 
     s1 = sp.add_parser("image", help="Augment a single image (.mat or .hdr)")
     s1.add_argument("--path", required=True)
@@ -100,6 +91,7 @@ def _add_augmentation(sub):
             rotate=tuple(a.rotate) if a.rotate else None,
             shear=tuple(a.shear) if a.shear else None,
             scale=tuple(a.scale) if a.scale else None,
+            seed=a.seed,
         )
     )
 
@@ -117,6 +109,7 @@ def _add_augmentation(sub):
             rotate=tuple(a.rotate) if a.rotate else None,
             shear=tuple(a.shear) if a.shear else None,
             scale=tuple(a.scale) if a.scale else None,
+            seed=a.seed,
         )
     )
 
@@ -134,6 +127,7 @@ def _add_augmentation(sub):
             rotate=tuple(a.rotate) if a.rotate else None,
             shear=tuple(a.shear) if a.shear else None,
             scale=tuple(a.scale) if a.scale else None,
+            seed=a.seed,
         )
     )
 

@@ -6,10 +6,10 @@ import re
 from typing import Dict, Optional, List
 
 import numpy as np
-from spectral import envi, io
+from .envi_io import read_envi, read_header
+from .utils import align_wavelengths
 from skimage.filters import threshold_multiotsu
-from skimage.morphology import remove_small_objects
-from scipy.ndimage import binary_fill_holes
+from scipy.ndimage import binary_fill_holes, label
 from scipy.io import savemat
 
 # ----- camera / pipeline defaults (mirrors your MATLAB) -----
@@ -39,6 +39,8 @@ def _check_factor(k: int, name: str):
 
 def _bin_spectral(arr: np.ndarray, k: int) -> np.ndarray:
     b = arr.shape[-1]
+    if k > b:
+        raise ValueError(f"spectral_bin={k} exceeds available bands={b}")
     if b % k != 0:
         arr = arr[..., : (b // k) * k]
         b = arr.shape[-1]
@@ -47,6 +49,8 @@ def _bin_spectral(arr: np.ndarray, k: int) -> np.ndarray:
 
 def _bin_spatial_along_samples(arr: np.ndarray, k: int) -> np.ndarray:
     s = arr.shape[1]
+    if k > s:
+        raise ValueError(f"spatial_bin={k} exceeds available samples={s}")
     if s % k != 0:
         arr = arr[:, : (s // k) * k, :]
         s = arr.shape[1]
@@ -65,7 +69,12 @@ def _rotate(arr: np.ndarray, k: int) -> np.ndarray:
 def _imquantize_mask(img: np.ndarray) -> np.ndarray:
     ths = threshold_multiotsu(img, classes=2)
     mask = (img >= ths[0])
-    mask = remove_small_objects(mask, 100, connectivity=2)
+    # Connected-component area filtering without deprecated skimage parameters.
+    labeled, count = label(mask, structure=np.ones((3, 3), dtype=np.uint8))
+    sizes = np.bincount(labeled.ravel())
+    selected = (sizes >= 100)
+    selected[0] = False
+    mask = selected[labeled]
     mask = binary_fill_holes(mask)
     return mask
 
@@ -79,25 +88,32 @@ def _extract_masked_spectra(cube: np.ndarray, mask: np.ndarray) -> np.ndarray:
 
 # case-insensitive _R/_F + .hdr/.HDR + .img/.IMG
 def _read_envi_cube(base: str, suffix: str) -> np.ndarray:
-    hdr_candidates = [f"{base}_{suffix}.hdr", f"{base}_{suffix}.HDR"]
-    for hdr in hdr_candidates:
-        if os.path.exists(hdr):
-            ds = envi.open(hdr)
-            return np.asarray(ds.load())
+    """Read ENVI sample/dark data. Legacy headerless BIL input is supported."""
+    for ext in ('.hdr', '.HDR'):
+        name = f"{base}_{suffix}{ext}"
+        if os.path.isfile(name):
+            cube, _ = read_envi(name)
+            return cube
+    for ext in ('.img', '.IMG'):
+        name = f"{base}_{suffix}{ext}"
+        if os.path.isfile(name):
+            lines = N_LINE_SAMPLE if suffix.upper() == 'R' else N_LINE_DARK
+            expected = lines * N_SAMPLE * N_BAND
+            if os.path.getsize(name) != expected * np.dtype('<i2').itemsize:
+                raise ValueError(f"Headerless raw file does not match legacy {lines}x{N_SAMPLE}x{N_BAND}: {name}")
+            return np.fromfile(name, dtype='<i2').reshape(lines, N_BAND, N_SAMPLE).transpose(0, 2, 1)
+    raise FileNotFoundError(f"Missing ENVI sample/dark cube: {base}_{suffix}.hdr/.img")
 
-    img_candidates = [f"{base}_{suffix}.img", f"{base}_{suffix}.IMG"]
-    for img in img_candidates:
-        if os.path.exists(img):
-            shape = (
-                N_LINE_SAMPLE if suffix.upper() == "R" else N_LINE_DARK,
-                N_SAMPLE,
-                N_BAND,
-            )
-            arr = io.bilopen(img, shape=shape, dtype=np.int16, byteorder="<").load()
-            return np.asarray(arr)
 
-    raise FileNotFoundError(f"Could not find any of {hdr_candidates + img_candidates}")
-
+def _sample_wavelengths(base: str, n_bands: int) -> Optional[np.ndarray]:
+    """Load raw sample ENVI wavelengths and align to calibrated bands, if present."""
+    for ext in ('.hdr', '.HDR'):
+        hdr = f'{base}_R{ext}'
+        if os.path.isfile(hdr):
+            raw = read_header(hdr).get('wavelength')
+            if raw is not None:
+                return align_wavelengths(np.asarray(raw, dtype=float), n_bands)
+    return None
 
 _BASE_RE = re.compile(r"_(R|F)\.(hdr|img)$", flags=re.IGNORECASE)
 
@@ -181,8 +197,11 @@ def _calibrate_pair(
     idx_f_stop  = INDEX_PLANT_R.stop  + INDEX_PLANT_F_SHIFT
     F_plant = F_sample_rot[:, slice(idx_f_start, idx_f_stop), :]
 
-    # mask from R@815
-    R815 = R_plant[:, :, B815]
+    # The original MATLAB band B815=80 corresponds to k=3 binning.
+    # Scale its native-band location when the user selects another factor.
+    reference_native_band = (B815 + 0.5) * DEFAULT_SPECTRAL_BIN - 0.5
+    nir_idx = min(R_plant.shape[2] - 1, max(0, int(round((reference_native_band + 0.5) / spectral_bin - 0.5))))
+    R815 = R_plant[:, :, nir_idx]
     M_plant = _imquantize_mask(R815)
 
     # abnormal reflectance removal
@@ -232,27 +251,31 @@ def calibrate_folder(
     _check_factor(spectral_bin, "spectral_bin")
     _check_factor(spatial_bin,  "spatial_bin")
 
-    # gather R candidates, case-insensitive
-    candidates = set()
-    for p in glob.glob(os.path.join(folder, "*_R.*")):
-        candidates.add(p)
-    for p in glob.glob(os.path.join(folder, "*_r.*")):
-        candidates.add(p)
+    # Only raw ENVI files count; .mat outputs are not calibration inputs.
+    # Key by sample stem to avoid processing both .hdr and .img twice.
+    candidates: Dict[str, str] = {}
+    for filename in sorted(os.listdir(folder)):
+        lower = filename.lower()
+        if not lower.endswith(('.hdr', '.img')) or not lower.rsplit('.', 1)[0].endswith('_r'):
+            continue
+        base = _strip_base(os.path.join(folder, filename))
+        candidates[base.lower()] = base
 
-    norm_dark = os.path.normcase(_strip_base(dark_base))
+    norm_dark = os.path.abspath(_strip_base(dark_base)).lower()
     results: List[Dict[str, np.ndarray]] = []
-
-    for rfile in sorted(candidates):
-        base = _strip_base(rfile)
-        if os.path.normcase(base) == norm_dark:
-            continue  # skip dark
-
+    for base in sorted(candidates.values()):
+        if os.path.abspath(base).lower() == norm_dark:
+            continue
         out = _calibrate_pair(base, dark_base, spectral_bin, spatial_bin)
-
-        # save calibrated cubes for future clipping/plotting
-        savemat(base + "_R.mat", {"R_plant": out["R_plant"]})
-        savemat(base + "_F.mat", {"F_plant": out["F_plant"]})
-
+        # Preserve wavelength calibration when the ENVI header provides it.
+        wl = _sample_wavelengths(base, out['R_plant'].shape[2])
+        r_payload = {'R_plant': out['R_plant']}
+        f_payload = {'F_plant': out['F_plant']}
+        if wl is not None:
+            r_payload['wavelength'] = wl
+            f_payload['wavelength'] = wl
+        savemat(base + '_R.mat', r_payload)
+        savemat(base + '_F.mat', f_payload)
         results.append(out)
     return results
 
@@ -287,8 +310,14 @@ def main(argv: Optional[List[str]] = None):
             raise ValueError("spectral bin 0 is not allowed.")
         out = calibrate(args.sample, args.dark, spectral_bin=args.k, spatial_bin=args.spatial)
         # save outputs like folder mode
-        savemat(args.sample + "_R.mat", {"R_plant": out["R_plant"]})
-        savemat(args.sample + "_F.mat", {"F_plant": out["F_plant"]})
+        wl = _sample_wavelengths(args.sample, out['R_plant'].shape[2])
+        r_payload = {'R_plant': out['R_plant']}
+        f_payload = {'F_plant': out['F_plant']}
+        if wl is not None:
+            r_payload['wavelength'] = wl
+            f_payload['wavelength'] = wl
+        savemat(args.sample + '_R.mat', r_payload)
+        savemat(args.sample + '_F.mat', f_payload)
         print(f"Calibrated and saved: {args.sample}_R.mat, {args.sample}_F.mat")
 
     elif args.cmd == "calibrate-folder":

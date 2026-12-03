@@ -1,363 +1,289 @@
+"""Vegetation-index segmentation, leaf clipping and optional spectral quality control."""
 from __future__ import annotations
 
-import os
-import glob
-from typing import Optional, List, Dict, Tuple
+import argparse
+import json
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
-import numpy as np
 import cv2
-from spectral import envi
+import numpy as np
 from scipy.io import loadmat
 
-from .utils import load_wavelengths, ensure_outdir
+from .envi_io import write_envi
+from .utils import align_wavelengths, ensure_outdir, load_wavelengths, nearest_band
 
 
-# ---------- helpers ----------
-def _nearest_band(wavelengths: np.ndarray, target_nm: float) -> int:
-    return int(np.argmin(np.abs(wavelengths - target_nm)))
-
-
-def _compute_index(
-    cube: np.ndarray,
-    index: str,
-    wavelengths: Optional[np.ndarray] = None,
-    *,
-    # fallback band indices if wavelengths are not provided:
-    red_idx: Optional[int] = None,
-    green_idx: Optional[int] = None,
-    rededge_idx: Optional[int] = None,
-    nir_idx: Optional[int] = None,
-) -> np.ndarray:
-    """
-    Compute NDVI, CI-RedEdge, or GCI using either wavelengths (preferred)
-    or explicit band indices (if wavelengths is None).
-    """
-    index = index.lower().strip()
-
+def _compute_index(cube: np.ndarray, index: str,
+                   wavelengths: Optional[np.ndarray] = None, *,
+                   red_idx: Optional[int] = None, green_idx: Optional[int] = None,
+                   rededge_idx: Optional[int] = None, nir_idx: Optional[int] = None) -> np.ndarray:
+    """Return 2D NDVI, CI-RedEdge or GCI for a calibrated reflectance cube."""
+    index = index.lower().replace('-', '').replace('_', '')
+    if index not in ('ndvi', 'ciredge', 'gci'):
+        raise ValueError('index must be one of: ndvi, ciredge, gci')
     if wavelengths is not None:
-        if index == "ndvi":
-            red = cube[:, :, _nearest_band(wavelengths, 660.0)]
-            nir = cube[:, :, _nearest_band(wavelengths, 850.0)]
-            idx = (nir - red) / (nir + red + 1e-12)
-        elif index in ("ci_rededge", "ciredge", "ci-rededge"):
-            re  = cube[:, :, _nearest_band(wavelengths, 710.0)]
-            nir = cube[:, :, _nearest_band(wavelengths, 850.0)]
-            idx = (nir / (re + 1e-12)) - 1.0
-        elif index == "gci":
-            g   = cube[:, :, _nearest_band(wavelengths, 550.0)]
-            nir = cube[:, :, _nearest_band(wavelengths, 850.0)]
-            idx = (nir / (g + 1e-12)) - 1.0
+        wavelengths = align_wavelengths(wavelengths, cube.shape[2])
+        nir_idx = nearest_band(wavelengths, 850.0)
+        red_idx = nearest_band(wavelengths, 660.0) if index == 'ndvi' else red_idx
+        rededge_idx = nearest_band(wavelengths, 710.0) if index == 'ciredge' else rededge_idx
+        green_idx = nearest_band(wavelengths, 550.0) if index == 'gci' else green_idx
+    else:
+        needed = {'ndvi': (red_idx, nir_idx), 'ciredge': (rededge_idx, nir_idx),
+                  'gci': (green_idx, nir_idx)}[index]
+        if any(v is None for v in needed):
+            raise ValueError('Vegetation index needs wavelengths_mat/csv, calibrated MAT wavelength, '
+                             'or explicit band indices when calling _compute_index')
+    a = np.asarray(cube, dtype=np.float32)
+    nir = a[..., nir_idx]
+    with np.errstate(divide='ignore', invalid='ignore'):
+        if index == 'ndvi':
+            red = a[..., red_idx]
+            denominator = nir + red
+            values = np.divide(nir - red, denominator,
+                               out=np.zeros_like(nir), where=np.abs(denominator) > 1e-12)
         else:
-            raise ValueError("index must be one of: ndvi, ciredge, gci")
-        return idx
-
-    # no wavelengths provided -> rely on explicit band indices
-    if index == "ndvi":
-        if red_idx is None or nir_idx is None:
-            raise ValueError("ndvi requires red_idx and nir_idx when no wavelengths are provided.")
-        red, nir = cube[:, :, red_idx], cube[:, :, nir_idx]
-        return (nir - red) / (nir + red + 1e-12)
-    elif index in ("ci_rededge", "ciredge", "ci-rededge"):
-        if rededge_idx is None or nir_idx is None:
-            raise ValueError("ciredge requires rededge_idx and nir_idx when no wavelengths are provided.")
-        re, nir = cube[:, :, rededge_idx], cube[:, :, nir_idx]
-        return (nir / (re + 1e-12)) - 1.0
-    elif index == "gci":
-        if green_idx is None or nir_idx is None:
-            raise ValueError("gci requires green_idx and nir_idx when no wavelengths are provided.")
-        g, nir = cube[:, :, green_idx], cube[:, :, nir_idx]
-        return (nir / (g + 1e-12)) - 1.0
-    else:
-        raise ValueError("index must be one of: ndvi, ciredge, gci")
+            comparison = a[..., rededge_idx if index == 'ciredge' else green_idx]
+            values = np.divide(nir, comparison,
+                               out=np.zeros_like(nir), where=np.abs(comparison) > 1e-12) - 1.0
+    return np.nan_to_num(values, nan=0.0, posinf=0.0, neginf=0.0)
 
 
-def _make_mask(
-    idx_img: np.ndarray,
-    *,
-    mode: str,               # "auto" (Otsu) or "manual"
-    threshold: Optional[float] = None,
-    min_area: int = 100,
-) -> np.ndarray:
-    """
-    Compute a binary leaf mask from index image.
-
-    mode="auto": Otsu threshold on normalized 8-bit index image.
-    mode="manual": threshold is a numeric cutoff (e.g., NDVI > 0.45).
-    """
-    img = idx_img.astype(np.float32)
-    if mode == "auto":
+def _make_mask(index_image: np.ndarray, *, mode: str, threshold: Optional[float] = None,
+               min_area: int = 100) -> np.ndarray:
+    """Otsu or manual index threshold, morphology and minimum contour area."""
+    img = np.nan_to_num(np.asarray(index_image, dtype=np.float32), nan=0.0)
+    if min_area < 1:
+        raise ValueError('min_area must be >= 1')
+    if mode == 'auto':
         norm = cv2.normalize(img, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
-        _, bin_img = cv2.threshold(norm, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        _, binary = cv2.threshold(norm, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    elif mode == 'manual':
+        if threshold is None or not np.isfinite(threshold):
+            raise ValueError('manual mode requires a finite threshold_value')
+        binary = (img > threshold).astype(np.uint8) * 255
     else:
-        if threshold is None:
-            raise ValueError("manual mode requires 'threshold'.")
-        bin_img = (img > float(threshold)).astype(np.uint8) * 255
-
-    # clean-up small specks; fill small holes
-    bin_img = cv2.morphologyEx(bin_img, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8), iterations=1)
-    bin_img = cv2.morphologyEx(bin_img, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8), iterations=1)
-
-    # contours
-    contours, _ = cv2.findContours(bin_img, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    mask = np.zeros_like(bin_img, dtype=np.uint8)
-    for c in contours:
-        if cv2.contourArea(c) >= float(min_area):
-            cv2.drawContours(mask, [c], -1, 255, thickness=-1)
-    return mask.astype(bool)
+        raise ValueError('threshold_mode must be auto or manual')
+    binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    result = np.zeros_like(binary)
+    for contour in contours:
+        if cv2.contourArea(contour) >= min_area:
+            cv2.drawContours(result, [contour], -1, 255, -1)
+    return result.astype(bool)
 
 
-def _save_envi(cube: np.ndarray, out_stem: str, wavelengths: Optional[np.ndarray] = None):
-    """
-    Save a 3D cube as ENVI .hdr/.img with optional wavelength metadata.
-    """
-    meta = {
-        "description": "Clipped leaf hypercube",
-        "samples": cube.shape[1],
-        "lines":   cube.shape[0],
-        "bands":   cube.shape[2],
-        "data type": 4,  # float32
-        "interleave": "bil",
-    }
-    if wavelengths is not None:
-        meta["wavelength"] = wavelengths.tolist()
-    envi.save_image(out_stem + ".hdr", cube.astype(np.float32), metadata=meta)
-
-
-def _clip_regions(
-    cube: np.ndarray,
-    mask: np.ndarray,
-    *,
-    mode: str,           # "square" or "tight"
-    size: int = 30,      # used for square
-    pad: int = 0,        # optional padding for tight
-) -> List[Tuple[int, int, int, int]]:
-    """
-    Return list of bounding boxes (x, y, w, h) for each leaf region.
-
-    - 'square': make a size×size box centered on each contour’s center.
-    - 'tight':   use the contour’s bounding rect with optional padding.
-    """
-    mask_u8 = (mask.astype(np.uint8) * 255)
-    contours, _ = cv2.findContours(mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+def _clip_regions(mask: np.ndarray, *, mode: str, size: int = 30,
+                  pad: int = 0) -> List[Tuple[int, int, int, int]]:
+    """Get (x,y,w,h) boxes for leaf candidates (square or tight)."""
+    if mode not in ('square', 'tight'):
+        raise ValueError('crop_mode must be square or tight')
+    if size < 1 or pad < 0:
+        raise ValueError('crop_size must be positive and pad nonnegative')
+    binary = mask.astype(np.uint8) * 255
+    contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     H, W = mask.shape
     boxes: List[Tuple[int, int, int, int]] = []
-
-    for c in contours:
-        x, y, w, h = cv2.boundingRect(c)
-        if mode == "square":
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        if mode == 'square':
+            width, height = min(size, W), min(size, H)
             cx, cy = x + w // 2, y + h // 2
-            half = size // 2
-            xs, ys = max(cx - half, 0), max(cy - half, 0)
-            xe, ye = min(cx + half, W), min(cy + half, H)
-            w2, h2 = xe - xs, ye - ys
-            if w2 < size or h2 < size:
-                pad_x = max(0, size - w2)
-                pad_y = max(0, size - h2)
-                xs = max(xs - pad_x // 2, 0)
-                xe = min(xs + size, W)
-                ys = max(ys - pad_y // 2, 0)
-                ye = min(ys + size, H)
-            boxes.append((xs, ys, min(size, W - xs), min(size, H - ys)))
+            x0 = max(0, min(cx - width // 2, W - width))
+            y0 = max(0, min(cy - height // 2, H - height))
+            boxes.append((x0, y0, width, height))
         else:
-            xs = max(x - pad, 0)
-            ys = max(y - pad, 0)
-            xe = min(x + w + pad, W)
-            ye = min(y + h + pad, H)
-            boxes.append((xs, ys, xe - xs, ye - ys))
+            x0, y0 = max(0, x - pad), max(0, y - pad)
+            x1, y1 = min(W, x + w + pad), min(H, y + h + pad)
+            boxes.append((x0, y0, x1 - x0, y1 - y0))
     return boxes
 
 
-# ---------- public API ----------
-def clip_sample(
-    sample_mat_stem: str,
-    *,
-    index: str,                        # "ndvi", "ciredge", "gci"
-    wavelengths_mat: Optional[str] = None,
-    wavelengths_csv: Optional[str] = None,
-    threshold_mode: str = "auto",      # "auto" or "manual"
-    threshold_value: Optional[float] = None,
-    min_area: int = 100,
-    crop_mode: str = "square",         # "square" or "tight"
-    crop_size: int = 30,               # for square
-    pad: int = 0,                      # for tight
-    outdir: Optional[str] = None,
-) -> List[str]:
+def _center_roi_mean_spectrum(cube: np.ndarray, roi: int = 5) -> np.ndarray:
+    """Mean full spectrum of a center ROI; roi=1 selects only center pixel."""
+    if roi < 1 or roi % 2 == 0:
+        raise ValueError('qc_roi must be a positive odd number (1,3,5,...)')
+    h, w, b = cube.shape
+    half = roi // 2
+    cy, cx = h // 2, w // 2
+    patch = cube[max(0, cy-half):min(h, cy+half+1),
+                 max(0, cx-half):min(w, cx+half+1), :]
+    return np.asarray(patch, dtype=float).reshape(-1, b).mean(axis=0)
+
+
+def _get_wavelengths(mat_data: dict, n_bands: int, wavelengths_mat: Optional[str],
+                     wavelengths_csv: Optional[str]) -> np.ndarray:
+    wavelengths = load_wavelengths(wavelengths_mat=wavelengths_mat,
+                                   wavelengths_csv=wavelengths_csv, n_bands=n_bands)
+    if wavelengths is None and 'wavelength' in mat_data:
+        wavelengths = align_wavelengths(mat_data['wavelength'], n_bands)
+    if wavelengths is None:
+        raise ValueError('Missing wavelengths: supply wavelengths_mat / wavelengths_csv, '
+                         'or use calibrated MAT with wavelength metadata. '
+                         'Band-index guesses are not safe for plant QC.')
+    return wavelengths
+
+
+def _remove_stale_pair(stem: Path) -> None:
+    """Remove only the matching opposite-status files from earlier QC runs."""
+    for suffix in ('.hdr', '.img'):
+        target = Path(str(stem) + suffix)
+        if target.exists():
+            target.unlink()
+
+
+def clip_sample(sample_mat_stem: str, *, index: str,
+                wavelengths_mat: Optional[str] = None,
+                wavelengths_csv: Optional[str] = None,
+                threshold_mode: str = 'auto', threshold_value: Optional[float] = None,
+                min_area: int = 100, crop_mode: str = 'square',
+                crop_size: int = 30, pad: int = 0, outdir: Optional[str] = None,
+                qc_enable: bool = False, qc_mode: str = 'relative',
+                qc_require_green: bool = True, qc_nir_min: float = 0.15,
+                qc_nir_nm: float = 850.0, qc_roi: int = 5,
+                qc_print: bool = False, qc_rejected_subdir: str = 'rejected_qc') -> List[str]:
+    """Clip one calibrated <stem>_R.mat and optionally apply per-crop QC.
+
+    QC 'relative' (default) keeps NIR > Red and (optionally) Green > Red.
+    QC 'nir_threshold' keeps NIR >= qc_nir_min (legacy absolute method).
+    QC uses mean spectrum of a centered ROI, not voting across crops.
+    Rejected clips are saved to rejected_qc; no crops are lost automatically.
     """
-    Clip one calibrated sample saved as <stem>_R.mat (and optionally F in <stem>_F.mat).
-
-    Saves each clip as ENVI .hdr/.img under 'clipped_hypercubes' (or `outdir`).
-
-    Returns
-    -------
-    list of str
-        List of ENVI output stems (without extension).
-    """
-    R_path = sample_mat_stem + "_R.mat"
-    if not os.path.exists(R_path):
-        raise FileNotFoundError(f"Missing calibrated MAT: {R_path}")
-
-    m = loadmat(R_path)
-    if "R_plant" not in m:
-        raise KeyError("MAT file must contain key 'R_plant'.")
-    cube = m["R_plant"]  # (H, W, B) float32
-
-    # wavelengths (optional but preferred)
-    wavelengths = load_wavelengths(
-        wavelengths_mat=wavelengths_mat,
-        wavelengths_csv=wavelengths_csv,
-        envi_header_meta=None,
-    )
-
-    # index image
-    idx_img = _compute_index(cube, index=index, wavelengths=wavelengths)
-
-    # mask (auto Otsu or manual threshold like NDVI>0.45)
-    mask = _make_mask(
-        idx_img,
-        mode=("auto" if threshold_mode == "auto" else "manual"),
-        threshold=(None if threshold_mode == "auto" else float(threshold_value)),
-        min_area=int(min_area),
-    )
-
-    # bounding boxes
-    boxes = _clip_regions(cube, mask, mode=crop_mode, size=int(crop_size), pad=int(pad))
-
-    # output dir
+    path = Path(sample_mat_stem + '_R.mat')
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    mat = loadmat(path)
+    if 'R_plant' not in mat:
+        raise KeyError(f"Missing R_plant in {path}")
+    cube = np.asarray(mat['R_plant'], dtype=np.float32)
+    if cube.ndim != 3:
+        raise ValueError('R_plant must have (H,W,B) shape')
+    wl = _get_wavelengths(mat, cube.shape[2], wavelengths_mat, wavelengths_csv)
+    mask = _make_mask(_compute_index(cube, index, wl), mode=threshold_mode,
+                      threshold=threshold_value, min_area=min_area)
+    boxes = _clip_regions(mask, mode=crop_mode, size=crop_size, pad=pad)
     if outdir is None:
-        outdir = os.path.join(os.path.dirname(R_path), "clipped_hypercubes")
+        outdir = str(path.parent / 'clipped_hypercubes')
     ensure_outdir(outdir)
-
-    # save clips
+    rejected_dir = Path(outdir) / qc_rejected_subdir
+    if qc_enable:
+        if qc_mode not in ('relative', 'nir_threshold'):
+            raise ValueError('qc_mode must be relative or nir_threshold')
+        _center_roi_mean_spectrum(np.zeros((1, 1, cube.shape[2]), dtype=np.float32), qc_roi)  # validate
+        ensure_outdir(str(rejected_dir))
+        red_idx = nearest_band(wl, 660.0) if qc_mode == 'relative' else None
+        green_idx = nearest_band(wl, 550.0) if qc_mode == 'relative' and qc_require_green else None
+        nir_idx = nearest_band(wl, qc_nir_nm)
     saved: List[str] = []
-    base_name = os.path.basename(sample_mat_stem)
+    rejected_count = 0
     for i, (x, y, w, h) in enumerate(boxes, 1):
-        clip = cube[y:y + h, x:x + w, :]
-        stem = os.path.join(outdir, f"{base_name}_leaf{i}")
-        _save_envi(clip, stem, wavelengths=wavelengths)
-        saved.append(stem)
+        clip = cube[y:y+h, x:x+w, :]
+        leaf_name = f'{Path(sample_mat_stem).name}_leaf{i}'
+        kept_stem = Path(outdir) / leaf_name
+        rejected_stem = rejected_dir / leaf_name
+        keep = True
+        if qc_enable:
+            spec = _center_roi_mean_spectrum(clip, qc_roi)
+            nir = float(spec[nir_idx])
+            if qc_mode == 'relative':
+                red = float(spec[red_idx])
+                green = float(spec[green_idx]) if qc_require_green else float('nan')
+                keep = bool(np.isfinite(nir) and np.isfinite(red) and nir > red and
+                            (not qc_require_green or (np.isfinite(green) and green > red)))
+            else:
+                red = green = float('nan')
+                keep = bool(np.isfinite(nir) and nir >= qc_nir_min)
+            if qc_print:
+                detail = (f'Green={green:.4f} Red={red:.4f} NIR={nir:.4f}'
+                          if qc_mode == 'relative' else f'NIR={nir:.4f} (min={qc_nir_min:.4f})')
+                print(f'{leaf_name} | center ROI {qc_roi}x{qc_roi} | {detail} | '
+                      f'{"KEEP" if keep else "REJECT"}')
+        if keep:
+            write_envi(str(kept_stem), clip, wavelengths=wl, description='Clipped leaf hypercube')
+            saved.append(str(kept_stem))
+            if qc_enable:
+                _remove_stale_pair(rejected_stem)
+        else:
+            write_envi(str(rejected_stem), clip, wavelengths=wl,
+                       description='Rejected candidate leaf hypercube')
+            _remove_stale_pair(kept_stem)
+            rejected_count += 1
+    if qc_enable and qc_print:
+        print(f'{path.stem}: kept {len(saved)}, rejected {rejected_count} (QC: {qc_mode})')
     return saved
 
 
-def clip_folder(
-    folder: str,
-    *,
-    index: str,
-    wavelengths_mat: Optional[str] = None,
-    wavelengths_csv: Optional[str] = None,
-    threshold_mode: str = "auto",
-    threshold_value: Optional[float] = None,
-    min_area: int = 100,
-    crop_mode: str = "square",
-    crop_size: int = 30,
-    pad: int = 0,
-    outdir: Optional[str] = None,
-) -> Dict[str, List[str]]:
-    """
-    Find all <stem>_R.mat in a folder and produce clipped hypercubes for each.
-
-    Returns
-    -------
-    dict
-        {<stem>: [saved_stems...], ...}
-    """
-    stems: List[str] = []
-    for p in sorted(glob.glob(os.path.join(folder, "*_R.mat"))):
-        stems.append(p[:-6])  # drop "_R.mat"
-
-    out: Dict[str, List[str]] = {}
-    for stem in stems:
-        out[stem] = clip_sample(
-            stem,
-            index=index,
-            wavelengths_mat=wavelengths_mat,
-            wavelengths_csv=wavelengths_csv,
-            threshold_mode=threshold_mode,
-            threshold_value=threshold_value,
-            min_area=min_area,
-            crop_mode=crop_mode,
-            crop_size=crop_size,
-            pad=pad,
-            outdir=outdir,
-        )
-    return out
+def clip_folder(folder: str, *, index: str,
+                wavelengths_mat: Optional[str] = None, wavelengths_csv: Optional[str] = None,
+                threshold_mode: str = 'auto', threshold_value: Optional[float] = None,
+                min_area: int = 100, crop_mode: str = 'square',
+                crop_size: int = 30, pad: int = 0, outdir: Optional[str] = None,
+                qc_enable: bool = False, qc_mode: str = 'relative',
+                qc_require_green: bool = True, qc_nir_min: float = 0.15,
+                qc_nir_nm: float = 850.0, qc_roi: int = 5,
+                qc_print: bool = False, qc_rejected_subdir: str = 'rejected_qc') -> Dict[str, List[str]]:
+    """Clip all calibrated *_R.mat files in a folder. Returns kept stems."""
+    root = Path(folder)
+    if not root.is_dir():
+        raise NotADirectoryError(root)
+    results: Dict[str, List[str]] = {}
+    for filename in sorted(root.iterdir()):
+        if not filename.is_file() or not filename.name.lower().endswith('_r.mat'):
+            continue
+        base = str(filename)[:-6]
+        results[base] = clip_sample(
+            base, index=index, wavelengths_mat=wavelengths_mat, wavelengths_csv=wavelengths_csv,
+            threshold_mode=threshold_mode, threshold_value=threshold_value,
+            min_area=min_area, crop_mode=crop_mode, crop_size=crop_size, pad=pad,
+            outdir=outdir, qc_enable=qc_enable, qc_mode=qc_mode,
+            qc_require_green=qc_require_green, qc_nir_min=qc_nir_min,
+            qc_nir_nm=qc_nir_nm, qc_roi=qc_roi, qc_print=qc_print,
+            qc_rejected_subdir=qc_rejected_subdir)
+    return results
 
 
-# ---------- CLI ----------
-def main(argv: Optional[List[str]] = None):
-    """
-    CLI entry for clipping (legacy). For unified CLI, use `mvos-hsi clipping ...`.
-    """
-    import argparse
-    import json
-
-    p = argparse.ArgumentParser(
-        prog="mvos-hsi-clip",
-        description="Clip calibrated HSI cubes into leaf hypercubes",
-    )
-    sub = p.add_subparsers(dest="cmd", required=True)
-
-    s1 = sub.add_parser("clip", help="Clip one sample (expects <stem>_R.mat)")
-    s1.add_argument("--stem", required=True, help="Base path without _R.mat/_F.mat")
-    s1.add_argument("--index", required=True, choices=["ndvi", "ciredge", "gci"])
-    s1.add_argument("--wavelengths-mat")
-    s1.add_argument("--wavelengths-csv")
-    s1.add_argument("--threshold-mode", default="auto", choices=["auto", "manual"])
-    s1.add_argument("--threshold-value", type=float)
-    s1.add_argument("--min-area", type=int, default=100)
-    s1.add_argument("--crop-mode", default="square", choices=["square", "tight"])
-    s1.add_argument("--crop-size", type=int, default=30)
-    s1.add_argument("--pad", type=int, default=0)
-    s1.add_argument("--outdir")
-
-    s2 = sub.add_parser(
-        "clip-folder",
-        help="Clip all samples in a folder (expects many <stem>_R.mat)",
-    )
-    s2.add_argument("--folder", required=True)
-    s2.add_argument("--index", required=True, choices=["ndvi", "ciredge", "gci"])
-    s2.add_argument("--wavelengths-mat")
-    s2.add_argument("--wavelengths-csv")
-    s2.add_argument("--threshold-mode", default="auto", choices=["auto", "manual"])
-    s2.add_argument("--threshold-value", type=float)
-    s2.add_argument("--min-area", type=int, default=100)
-    s2.add_argument("--crop-mode", default="square", choices=["square", "tight"])
-    s2.add_argument("--crop-size", type=int, default=30)
-    s2.add_argument("--pad", type=int, default=0)
-    s2.add_argument("--outdir")
-
-    args = p.parse_args(argv)
-
-    if args.cmd == "clip":
-        saved = clip_sample(
-            args.stem,
-            index=args.index,
-            wavelengths_mat=args.wavelengths_mat,
-            wavelengths_csv=args.wavelengths_csv,
-            threshold_mode=args.threshold_mode,
-            threshold_value=args.threshold_value,
-            min_area=args.min_area,
-            crop_mode=args.crop_mode,
-            crop_size=args.crop_size,
-            pad=args.pad,
-            outdir=args.outdir,
-        )
-        print(json.dumps({"saved": saved}, indent=2))
-    else:
-        res = clip_folder(
-            args.folder,
-            index=args.index,
-            wavelengths_mat=args.wavelengths_mat,
-            wavelengths_csv=args.wavelengths_csv,
-            threshold_mode=args.threshold_mode,
-            threshold_value=args.threshold_value,
-            min_area=args.min_area,
-            crop_mode=args.crop_mode,
-            crop_size=args.crop_size,
-            pad=args.pad,
-            outdir=args.outdir,
-        )
-        print(json.dumps({k: v for k, v in res.items()}, indent=2))
+def _add_cli_flags(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument('--index', choices=['ndvi', 'ciredge', 'gci'], default='ndvi')
+    sp.add_argument('--wavelengths-mat')
+    sp.add_argument('--wavelengths-csv')
+    sp.add_argument('--threshold-mode', choices=['auto', 'manual'], default='auto')
+    sp.add_argument('--threshold-value', type=float)
+    sp.add_argument('--min-area', type=int, default=100)
+    sp.add_argument('--crop-mode', choices=['square', 'tight'], default='square')
+    sp.add_argument('--crop-size', type=int, default=30)
+    sp.add_argument('--pad', type=int, default=0)
+    sp.add_argument('--outdir')
+    sp.add_argument('--qc', action='store_true')
+    sp.add_argument('--qc-mode', choices=['relative', 'nir_threshold'], default='relative')
+    sp.add_argument('--qc-no-green', action='store_true')
+    sp.add_argument('--qc-nir-min', type=float, default=0.15)
+    sp.add_argument('--qc-nir-nm', type=float, default=850.0)
+    sp.add_argument('--qc-roi', type=int, default=5)
+    sp.add_argument('--qc-print', action='store_true')
 
 
-if __name__ == "__main__":
+def main(argv: Optional[List[str]] = None) -> None:
+    """Legacy module CLI; the published unified CLI is mvos-hsi clipping folder."""
+    parser = argparse.ArgumentParser(prog='mvos-hsi-clip')
+    sub = parser.add_subparsers(dest='cmd', required=True)
+    single = sub.add_parser('clip', help='Clip one MAT sample stem')
+    single.add_argument('--stem', required=True)
+    _add_cli_flags(single)
+    folder = sub.add_parser('clip-folder', help='Clip all calibrated MAT samples')
+    folder.add_argument('--folder', required=True)
+    _add_cli_flags(folder)
+    a = parser.parse_args(argv)
+    options = dict(index=a.index, wavelengths_mat=a.wavelengths_mat,
+                   wavelengths_csv=a.wavelengths_csv, threshold_mode=a.threshold_mode,
+                   threshold_value=a.threshold_value, min_area=a.min_area,
+                   crop_mode=a.crop_mode, crop_size=a.crop_size, pad=a.pad,
+                   outdir=a.outdir, qc_enable=a.qc, qc_mode=a.qc_mode,
+                   qc_require_green=not a.qc_no_green, qc_nir_min=a.qc_nir_min,
+                   qc_nir_nm=a.qc_nir_nm, qc_roi=a.qc_roi, qc_print=a.qc_print)
+    result = clip_sample(a.stem, **options) if a.cmd == 'clip' else clip_folder(a.folder, **options)
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == '__main__':
     main()

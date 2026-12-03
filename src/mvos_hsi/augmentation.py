@@ -1,269 +1,164 @@
+"""Spatial hyperspectral data augmentation without legacy imgaug dependency.
+
+All operations use the same spatial mapping for every band; spectra are never
+mixed across wavelength channels.
+"""
 from __future__ import annotations
 
-import os
-import glob
-from typing import Optional, List, Dict
+import argparse
+import json
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import scipy.io as sio
-from spectral import envi, open_image
-from imgaug import augmenters as iaa
+from scipy.ndimage import affine_transform
 
-from .utils import ensure_outdir
+from .envi_io import read_envi, write_envi
+from .utils import ensure_outdir, load_wavelengths
 
 
-# -------- helpers --------
-def _build_aug_seq(
-    flip: bool = False,
-    rotate: Optional[tuple] = None,
-    shear: Optional[tuple] = None,
-    scale: Optional[tuple] = None,
-) -> iaa.Sequential:
+def _choose_range(rng: np.random.Generator, value: Optional[tuple],
+                  default: float) -> float:
+    if value is None:
+        return default
+    if len(value) != 2 or float(value[0]) > float(value[1]):
+        raise ValueError('Transform ranges must be a pair (minimum, maximum)')
+    return float(rng.uniform(value[0], value[1]))
+
+
+def _augment_cube(cube: np.ndarray, *, rng: np.random.Generator,
+                  flip: bool, rotate: Optional[tuple], shear: Optional[tuple],
+                  scale: Optional[tuple]) -> np.ndarray:
+    """Apply one random spatial transformation to all spectral bands together."""
+    a = np.asarray(cube, dtype=np.float32)
+    if flip and rng.random() < 0.5:
+        a = np.fliplr(a)
+    angle = np.deg2rad(_choose_range(rng, rotate, 0.0))
+    shear_angle = np.deg2rad(_choose_range(rng, shear, 0.0))
+    zoom = _choose_range(rng, scale, 1.0)
+    if zoom <= 0:
+        raise ValueError('Scale factors must be positive')
+    if abs(angle) < 1e-14 and abs(shear_angle) < 1e-14 and abs(zoom - 1) < 1e-14:
+        return np.ascontiguousarray(a)
+    # Matrix in (x,y) coordinates; affine_transform maps output -> input.
+    cs, sn = np.cos(angle), np.sin(angle)
+    forward_xy = np.array([[cs, -sn], [sn, cs]], dtype=float) @ \
+                 np.array([[1.0, np.tan(shear_angle)], [0.0, 1.0]]) @ \
+                 (np.eye(2) * zoom)
+    inverse_xy = np.linalg.inv(forward_xy)
+    h, w, b = a.shape
+    center_xy = np.array([(w-1)/2, (h-1)/2])
+    offset_xy = center_xy - inverse_xy @ center_xy
+    inverse_rc = inverse_xy[::-1, ::-1]
+    offset_rc = offset_xy[::-1]
+    out = np.empty_like(a)
+    for i in range(b):
+        out[..., i] = affine_transform(a[..., i], inverse_rc, offset_rc,
+                                      output_shape=(h, w), order=1,
+                                      mode='constant', cval=0.0,
+                                      prefilter=False)
+    return out
+
+
+def augment_image(path: str, num_aug: int, outdir: Optional[str] = None, *,
+                  flip: bool = False, rotate: Optional[tuple] = None,
+                  shear: Optional[tuple] = None, scale: Optional[tuple] = None,
+                  seed: Optional[int] = None) -> List[str]:
+    """Augment an ENVI HDR or MAT hypercube and save ``num_aug`` variants.
+
+    Returns filenames without extensions, matching the original public API.
     """
-    Build augmentation pipeline based on user choices.
-
-    Parameters
-    ----------
-    flip : bool
-        Apply horizontal flip with p=0.5 if True.
-    rotate : (min_deg, max_deg), optional
-        Rotation range in degrees.
-    shear : (min_deg, max_deg), optional
-        Shear range in degrees.
-    scale : (min_factor, max_factor), optional
-        Scaling factors.
-
-    Returns
-    -------
-    iaa.Sequential
-        Composed augmentation sequence.
-    """
-    augs = []
-    if flip:
-        augs.append(iaa.Fliplr(0.5))
-    if rotate is not None:
-        augs.append(iaa.Affine(rotate=rotate))
-    if shear is not None:
-        augs.append(iaa.Affine(shear=shear))
-    if scale is not None:
-        augs.append(iaa.Affine(scale=scale))
-    if not augs:
-        raise ValueError("No augmentation selected. Please specify at least one.")
-    return iaa.Sequential(augs)
-
-
-def _augment_cube(cube: np.ndarray, aug_seq) -> np.ndarray:
-    # imgaug expects (H,W,C)
-    return aug_seq.augment_image(cube)
-
-
-def _save_augmented_mat(cube: np.ndarray, out_path: str):
-    sio.savemat(out_path, {"R_Leaf": cube})
-
-
-def _save_augmented_envi(cube: np.ndarray, out_stem: str):
-    meta = {
-        "description": "Augmented hyperspectral cube",
-        "samples": cube.shape[1],
-        "lines":   cube.shape[0],
-        "bands":   cube.shape[2],
-        "data type": 4,  # float32
-        "interleave": "bil",
-    }
-    envi.save_image(out_stem + ".hdr", cube.astype(np.float32), metadata=meta)
-
-
-# -------- core functions --------
-def augment_image(
-    path: str,
-    num_aug: int,
-    outdir: Optional[str] = None,
-    *,
-    flip: bool = False,
-    rotate: Optional[tuple] = None,
-    shear: Optional[tuple] = None,
-    scale: Optional[tuple] = None,
-) -> List[str]:
-    """
-    Augment one hyperspectral cube (.mat or ENVI .hdr).
-
-    Parameters
-    ----------
-    path : str
-        Path to .mat or .hdr file.
-    num_aug : int
-        Number of augmented variants to create.
-    outdir : str, optional
-        Output directory (default: <folder>/augmented_hypercubes).
-    flip, rotate, shear, scale :
-        Augmentation options.
-
-    Returns
-    -------
-    list of str
-        List of saved stems (without extension).
-    """
-    aug_seq = _build_aug_seq(flip=flip, rotate=rotate, shear=shear, scale=scale)
-
-    if not os.path.exists(path):
-        raise FileNotFoundError(path)
-
-    if outdir is None:
-        outdir = os.path.join(os.path.dirname(path), "augmented_hypercubes")
-    ensure_outdir(outdir)
-
-    base = os.path.splitext(os.path.basename(path))[0]
-
-    # load cube
-    if path.lower().endswith(".mat"):
-        m = sio.loadmat(path)
-        if "R_plant" in m:
-            cube = m["R_plant"]
-        elif "R_Leaf" in m:
-            cube = m["R_Leaf"]
-        else:
-            raise KeyError("MAT must contain R_plant or R_Leaf.")
-        save_fn = lambda arr, stem: _save_augmented_mat(arr, os.path.join(outdir, stem + ".mat"))
-    elif path.lower().endswith(".hdr"):
-        cube = open_image(path).load().astype(np.float32)
-        save_fn = lambda arr, stem: _save_augmented_envi(arr, os.path.join(outdir, stem))
+    source = Path(path)
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    if num_aug < 1:
+        raise ValueError('num_aug must be >= 1')
+    if not any((flip, rotate is not None, shear is not None, scale is not None)):
+        raise ValueError('Enable at least one augmentation: flip, rotate, shear or scale')
+    dest = Path(outdir) if outdir is not None else source.parent / 'augmented_hypercubes'
+    ensure_outdir(str(dest))
+    if source.suffix.lower() == '.mat':
+        m = sio.loadmat(source)
+        key = next((k for k in ('R_plant','R_Leaf','F_plant','F_Leaf') if k in m), None)
+        if key is None:
+            raise KeyError('MAT needs R_plant, R_Leaf, F_plant or F_Leaf')
+        cube = np.asarray(m[key], dtype=np.float32)
+        wl = load_wavelengths(envi_header_meta=m, n_bands=cube.shape[-1]) if 'wavelength' in m else None
+    elif source.suffix.lower() == '.hdr':
+        cube, meta = read_envi(str(source))
+        wl = load_wavelengths(envi_header_meta=meta, n_bands=cube.shape[-1])
     else:
-        raise ValueError("Unsupported file type: must be .mat or .hdr")
-
-    saved: List[str] = []
-    for i in range(num_aug):
-        aug = _augment_cube(cube.copy(), aug_seq)
-        stem = f"{base}_aug{i+1}"
-        save_fn(aug, stem)
-        saved.append(stem)
-    return saved
-
-
-def augment_folder(
-    folder: str,
-    num_aug: int,
-    outdir: Optional[str] = None,
-    **kwargs,
-) -> Dict[str, List[str]]:
-    """
-    Augment all .mat/.hdr cubes in a folder with chosen augmentations.
-
-    Parameters
-    ----------
-    folder : str
-        Folder containing .mat/.hdr cubes.
-    num_aug : int
-        Number of augmented variants to create per image.
-    outdir : str, optional
-        Output folder (default: <folder>/augmented_hypercubes).
-    kwargs :
-        Passed through to `augment_image` (flip, rotate, shear, scale).
-
-    Returns
-    -------
-    dict
-        Mapping from input file path to list of saved stems.
-    """
-    files = glob.glob(os.path.join(folder, "*.mat")) + glob.glob(os.path.join(folder, "*.hdr"))
-    results: Dict[str, List[str]] = {}
-    for f in files:
-        results[f] = augment_image(f, num_aug, outdir=outdir, **kwargs)
-    return results
+        raise ValueError('Expected .mat or .hdr file')
+    rng = np.random.default_rng(seed)
+    stems: List[str] = []
+    for n in range(1, num_aug+1):
+        transformed = _augment_cube(cube, rng=rng, flip=flip, rotate=rotate,
+                                    shear=shear, scale=scale)
+        basename = f'{source.stem}_aug{n}'
+        if source.suffix.lower() == '.mat':
+            payload = {'R_Leaf': transformed}
+            if wl is not None:
+                payload['wavelength'] = wl
+            sio.savemat(dest / (basename + '.mat'), payload)
+        else:
+            write_envi(str(dest / basename), transformed, wavelengths=wl,
+                       description='Augmented hyperspectral cube')
+        stems.append(basename)
+    return stems
 
 
-def augment_classes(
-    root: str,
-    num_aug: int,
-    outdir: Optional[str] = None,
-    **kwargs,
-) -> Dict[str, Dict[str, List[str]]]:
-    """
-    Augment each class subfolder separately (root/classX/*.mat or *.hdr).
-
-    Parameters
-    ----------
-    root : str
-        Root folder, with subfolders for each class.
-    num_aug : int
-        Number of augmentations per image.
-    outdir : str, optional
-        If given, all class outputs go here; otherwise each class gets its own
-        `augmented_hypercubes` subfolder.
-    kwargs :
-        Passed through to `augment_folder`.
-
-    Returns
-    -------
-    dict
-        Mapping class name -> (mapping file -> list of saved stems).
-    """
-    results: Dict[str, Dict[str, List[str]]] = {}
-    for sub in sorted(os.listdir(root)):
-        subpath = os.path.join(root, sub)
-        if os.path.isdir(subpath):
-            results[sub] = augment_folder(
-                subpath,
-                num_aug,
-                outdir=(outdir or os.path.join(subpath, "augmented_hypercubes")),
-                **kwargs,
-            )
-    return results
+def augment_folder(folder: str, num_aug: int, outdir: Optional[str] = None,
+                   **kwargs) -> Dict[str, List[str]]:
+    """Augment each MAT/HDR in a folder (not recursively)."""
+    root = Path(folder)
+    if not root.is_dir():
+        raise NotADirectoryError(root)
+    candidates = sorted(p for p in root.iterdir() if p.is_file() and
+                        p.suffix.lower() in ('.hdr', '.mat'))
+    return {str(p): augment_image(str(p), num_aug, outdir=outdir, **kwargs)
+            for p in candidates}
 
 
-# -------- CLI --------
-def main(argv: Optional[List[str]] = None):
-    """
-    CLI entry for augmentation (legacy). For unified CLI, use `mvos-hsi augmentation ...`.
-    """
-    import argparse
-    import json
-
-    p = argparse.ArgumentParser(prog="mvos-hsi-augment", description="Augment hyperspectral cubes")
-    sub = p.add_subparsers(dest="cmd", required=True)
-
-    def add_aug_flags(sp):
-        sp.add_argument("--flip", action="store_true", help="Enable horizontal flip (p=0.5)")
-        sp.add_argument("--rotate", nargs=2, type=int, help="Rotation range, e.g. --rotate -10 10")
-        sp.add_argument("--shear", nargs=2, type=int, help="Shear range, e.g. --shear -16 16")
-        sp.add_argument("--scale", nargs=2, type=float, help="Scale range, e.g. --scale 0.9 1.1")
-
-    s1 = sub.add_parser("image", help="Augment one image")
-    s1.add_argument("--path", required=True)
-    s1.add_argument("--num", type=int, required=True)
-    s1.add_argument("--outdir")
-    add_aug_flags(s1)
-
-    s2 = sub.add_parser("folder", help="Augment all cubes in a folder")
-    s2.add_argument("--folder", required=True)
-    s2.add_argument("--num", type=int, required=True)
-    s2.add_argument("--outdir")
-    add_aug_flags(s2)
-
-    s3 = sub.add_parser("classes", help="Augment each class subfolder")
-    s3.add_argument("--root", required=True)
-    s3.add_argument("--num", type=int, required=True)
-    s3.add_argument("--outdir")
-    add_aug_flags(s3)
-
-    args = p.parse_args(argv)
-
-    kwargs = {
-        "flip": args.flip,
-        "rotate": tuple(args.rotate) if args.rotate else None,
-        "shear": tuple(args.shear) if args.shear else None,
-        "scale": tuple(args.scale) if args.scale else None,
-    }
-
-    if args.cmd == "image":
-        res = augment_image(args.path, args.num, outdir=args.outdir, **kwargs)
-        print(json.dumps({"saved": res}, indent=2))
-    elif args.cmd == "folder":
-        res = augment_folder(args.folder, args.num, outdir=args.outdir, **kwargs)
-        print(json.dumps(res, indent=2))
-    elif args.cmd == "classes":
-        res = augment_classes(args.root, args.num, outdir=args.outdir, **kwargs)
-        print(json.dumps(res, indent=2))
+def augment_classes(root: str, num_aug: int, outdir: Optional[str] = None,
+                    **kwargs) -> Dict[str, Dict[str, List[str]]]:
+    """Augment each class subfolder and preserve classes in output folders."""
+    path = Path(root)
+    if not path.is_dir():
+        raise NotADirectoryError(path)
+    result = {}
+    for cls in sorted(p for p in path.iterdir() if p.is_dir()):
+        destination = str(Path(outdir) / cls.name) if outdir else None
+        result[cls.name] = augment_folder(str(cls), num_aug, outdir=destination, **kwargs)
+    return result
 
 
-if __name__ == "__main__":
+def main(argv: Optional[List[str]] = None) -> None:
+    """Module CLI with image/folder/classes subcommands."""
+    parser = argparse.ArgumentParser(prog='mvos-hsi-augment')
+    sub = parser.add_subparsers(dest='command', required=True)
+    for name, source_arg in [('image', 'path'), ('folder', 'folder'), ('classes', 'root')]:
+        sp = sub.add_parser(name)
+        sp.add_argument('--'+source_arg, required=True)
+        sp.add_argument('--num', type=int, default=3)
+        sp.add_argument('--outdir')
+        sp.add_argument('--flip', action='store_true')
+        sp.add_argument('--rotate', nargs=2, type=float)
+        sp.add_argument('--shear', nargs=2, type=float)
+        sp.add_argument('--scale', nargs=2, type=float)
+        sp.add_argument('--seed', type=int)
+    args = parser.parse_args(argv)
+    options = dict(flip=args.flip, rotate=tuple(args.rotate) if args.rotate else None,
+                   shear=tuple(args.shear) if args.shear else None,
+                   scale=tuple(args.scale) if args.scale else None, seed=args.seed)
+    if args.command == 'image':
+        out = augment_image(args.path, args.num, outdir=args.outdir, **options)
+    elif args.command == 'folder':
+        out = augment_folder(args.folder, args.num, outdir=args.outdir, **options)
+    else:
+        out = augment_classes(args.root, args.num, outdir=args.outdir, **options)
+    print(json.dumps(out, indent=2))
+
+
+if __name__ == '__main__':
     main()
